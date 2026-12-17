@@ -1,0 +1,33 @@
+{
+  "name": "handwritten",
+  "author": "CATEIN",
+  "version": "2.2.0",
+  "description": "Pebble watchface that writes the time in procedurally generated handwriting",
+  "keywords": ["pebble-app"],
+  "private": true,
+  "dependencies": {
+    "@rebble/clay": "^1.1.0"
+  },
+  "pebble": {
+    "displayName": "Handwritten",
+    "uuid": "f7c7ff8d-6ea7-4c59-9ab2-6eed3240a1ad",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "targetPlatforms": ["aplite", "basalt", "chalk", "diorite", "emery", "flint", "gabbro"],
+    "watchapp": {
+      "watchface": true
+    },
+    "capabilities": ["configurable"],
+    "messageKeys": ["Inverted", "Care", "Erase", "DoubleFlick", "Styles[4]"],
+    "resources": {
+      "media": [
+        {
+          "type": "bitmap",
+          "name": "IMAGE_MENU_ICON",
+          "file": "images/menu_icon_num6.png",
+          "menuIcon": true
+        }
+      ]
+    }
+  }
+}
