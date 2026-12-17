@@ -32,7 +32,8 @@ exactly as they were written.
 ## Settings
 
 - **White background**
-- **Handwriting**: neat, casual, sloppy or doctor's scrawl
+- **Handwriting**: neat, casual, sloppy, doctor's scrawl, or random, which picks
+  from the styles you leave ticked for every new hand
 - **Erase old words**: rub words out before writing new ones
 - **Double wrist flick**: flick twice to write the time again in a new hand
 

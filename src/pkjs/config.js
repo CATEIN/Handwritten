@@ -21,8 +21,17 @@ module.exports = [
           { label: 'Neat', value: '0' },
           { label: 'Casual', value: '1' },
           { label: 'Sloppy', value: '2' },
-          { label: 'Doctor\'s scrawl', value: '3' }
+          { label: 'Doctor\'s scrawl', value: '3' },
+          { label: 'Random', value: '4' }
         ]
+      },
+      {
+        type: 'checkboxgroup',
+        messageKey: 'Styles',
+        label: 'Random picks from',
+        description: 'A new style every hour, and whenever the time is rewritten.',
+        defaultValue: [true, true, true, true],
+        options: ['Neat', 'Casual', 'Sloppy', 'Doctor\'s scrawl']
       },
       {
         type: 'toggle',

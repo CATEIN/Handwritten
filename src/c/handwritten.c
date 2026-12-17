@@ -21,6 +21,11 @@
 #define FLICK_PKEY 1
 #define ERASE_PKEY 2
 #define CARE_PKEY 3
+#define STYLES_PKEY 4
+
+// Value of the handwriting setting that comes after the HandCare values.
+#define CARE_RANDOM (HandScrawl + 1)
+#define ALL_STYLES ((1 << CARE_RANDOM) - 1)
 
 #define FRAME_MS 33
 #define FRAMES_PER_WORD 24
@@ -72,18 +77,23 @@ static AppTimer *s_flick_timer;
 static bool s_inverted;
 static bool s_flick = true;
 static bool s_erase = true;
-static HandCare s_care = HandSloppy;
+static int s_care = HandSloppy;        // a HandCare or CARE_RANDOM
+static int s_styles = ALL_STYLES;      // bit set of HandCares for CARE_RANDOM
 
 //==============================================================================
 // WRITING
 //==============================================================================
 
 static uint32_t new_seed(void) {
-  static uint32_t count;
+  // Ticks come at regular times, so the clock has to be scrambled well.
+  static uint32_t state;
   time_t seconds;
   uint16_t ms;
   time_ms(&seconds, &ms);
-  return (uint32_t)seconds * 1000 + ms + (++count) * 0x9e3779b9;
+  state += (uint32_t)seconds * 1000 + ms + 0x9e3779b9;
+  state = (state ^ (state >> 16)) * 0x85ebca6b;
+  state = (state ^ (state >> 13)) * 0xc2b2ae35;
+  return state ^= state >> 16;
 }
 
 #ifdef PBL_ROUND
@@ -214,6 +224,19 @@ static void handle_erase_frame(void *context) {
   draw_page();  // also sweeps away the crumbs
 }
 
+static HandCare pick_care(void) {
+  if (s_care != CARE_RANDOM) {
+    return s_care;
+  }
+  // With everything disabled, anything goes.
+  const int styles = s_styles ? s_styles : ALL_STYLES;
+  HandCare care;
+  do {
+    care = new_seed() % CARE_RANDOM;
+  } while (!(styles & (1 << care)));
+  return care;
+}
+
 // Replace the words on the page. With `rewrite`, write all of them anew in
 // another hand even if they stay the same.
 static void set_words(const char *const texts[MAX_WORDS], bool rewrite) {
@@ -250,7 +273,7 @@ static void set_words(const char *const texts[MAX_WORDS], bool rewrite) {
     }
   }
   if (rewrite) {
-    hand_random(&s_hand, s_care, new_seed());
+    hand_random(&s_hand, pick_care(), new_seed());
   }
 
   if (erase && !s_under) {
@@ -435,10 +458,22 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     s_erase = value != 0;
     persist_write_bool(ERASE_PKEY, s_erase);
   }
+
+  const int old_care = s_care, old_styles = s_styles;
   if (read_setting(iter, MESSAGE_KEY_Care, &value) &&
-      value >= HandNeat && value <= HandScrawl && value != (int)s_care) {
+      value >= HandNeat && value <= CARE_RANDOM) {
     s_care = value;
     persist_write_int(CARE_PKEY, s_care);
+  }
+  for (int i = 0; i < CARE_RANDOM; i++) {
+    if (read_setting(iter, MESSAGE_KEY_Styles + i, &value)) {
+      s_styles = value ? s_styles | 1 << i : s_styles & ~(1 << i);
+    }
+  }
+  if (s_styles != old_styles) {
+    persist_write_int(STYLES_PKEY, s_styles);
+  }
+  if (s_care != old_care || (s_care == CARE_RANDOM && s_styles != old_styles)) {
     rewrite_time();
   }
 }
@@ -453,6 +488,9 @@ static void load_settings(void) {
   }
   if (persist_exists(CARE_PKEY)) {
     s_care = persist_read_int(CARE_PKEY);
+  }
+  if (persist_exists(STYLES_PKEY)) {
+    s_styles = persist_read_int(STYLES_PKEY);
   }
 }
 
