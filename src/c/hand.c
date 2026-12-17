@@ -95,7 +95,17 @@ static const Glyph *find_glyph(char letter, uint8_t forms) {
 // STYLE
 //==============================================================================
 
-void hand_random(Hand *hand, uint32_t seed) {
+void hand_random(Hand *hand, HandCare care, uint32_t seed) {
+  // Sloppier writing is faster: it wobbles more, but mostly it cuts corners,
+  // runs out of steam and overshoots.
+  static const struct {
+    int16_t messy, haste, fade, bow, fling;
+  } CARE[] = {
+    [HandNeat] = { 130, 0, 10, 1, 1 },
+    [HandCasual] = { 220, 45, 50, 3, 4 },
+    [HandSloppy] = { 320, 95, 90, 5, 9 },
+    [HandScrawl] = { 430, 140, 125, 7, 14 },
+  };
   uint32_t rng = seed_random(seed);
   *hand = (Hand) {
     .slant = around(&rng, 70, 80),
@@ -106,7 +116,11 @@ void hand_random(Hand *hand, uint32_t seed) {
     .spacing = between(&rng, -1, 3),
     .pen = between(&rng, 235, 430),
     .contrast = between(&rng, 0, 120),
-    .messy = between(&rng, 120, 330),
+    .messy = CARE[care].messy * between(&rng, 180, 300) / 256,
+    .haste = CARE[care].haste * between(&rng, 180, 300) / 256,
+    .fade = CARE[care].fade * between(&rng, 100, 300) / 256,
+    .bow = CARE[care].bow,
+    .fling = CARE[care].fling,
     .lifts = between(&rng, 0, 2) ? 0 : between(&rng, 40, 160),
     .forms = next_random(&rng) >> 24,
   };
@@ -137,17 +151,23 @@ void hand_compose(HandPath *path, const char *word, const Hand *hand,
   const int slant = hand->slant + around(&rng, 0, 20);
   const int width = hand->width * around(&rng, 256, 20) / 256;
   const int wobble = 16 * hand->messy / 256;            // Q4 units
-  const int slope = around(&rng, 6, 12);                // Q8, baseline tilt
+  const int slope = around(&rng, 6, 12 + hand->bow);    // Q8, baseline tilt
+  const int bow = around(&rng, 0, 16 * hand->bow);      // Q4 units
   path->curve = hand->curve + around(&rng, 0, 12);
   path->contrast = hand->contrast;
 
   // i dots, t and f bars and x strokes are added after the rest of the word.
-  struct { char letter; int16_t x, lift; } marks[4];
+  struct { char letter; uint8_t tip; int16_t x, lift; } marks[4];
   int mark_count = 0;
 
   int pen_x = 0;
-  int drift = 0;
+  int drift = 0, lean = 0;
   bool lifted = true;
+
+  int letters = 0;
+  while (word[letters]) {
+    letters++;
+  }
 
   for (const char *c = word; *c; c++) {
     if (*c == '\'') {
@@ -167,15 +187,19 @@ void hand_compose(HandPath *path, const char *word, const Hand *hand,
       continue;
     }
 
-    const int letter_width = width * around(&rng, 256, 36) / 256;
-    const int letter_height = around(&rng, 256, 28);
-    const int letter_slant = slant + around(&rng, 0, hand->messy / 14);
+    const int tired = 256 - hand->fade * (int)(c - word) / letters;  // Q8
+    const int letter_width = width * around(&rng, 256, 20 + hand->messy / 8) / 256 *
+                             (256 + tired) / 512;
+    const int letter_height = around(&rng, tired, 12 + hand->messy / 11);
+    lean = lean / 2 + around(&rng, 0, hand->messy / 10);
+    const int letter_slant = slant + lean;
     const int loop = hand->loop * around(&rng, 256, 80) / 256;
     drift = drift / 2 + around(&rng, 0, wobble);
 
     if (mark_count < 4 &&
         (*c == 'i' || *c == 't' || *c == 'x' || (*c == 'f' && glyph->form))) {
       marks[mark_count].letter = *c;
+      marks[mark_count].tip = path->count;
       marks[mark_count].x = pen_x;
       marks[mark_count++].lift = drift;
     }
@@ -210,26 +234,51 @@ void hand_compose(HandPath *path, const char *word, const Hand *hand,
     lifted = (next_random(&rng) >> 24) < hand->lifts;
   }
 
+  // Cut corners: pull every point towards the middle of its neighbours.
+  for (int i = 1, px = path->x[0], py = path->y[0]; i + 1 < path->count; i++) {
+    const int x = path->x[i], y = path->y[i];
+    if (!path->start[i] && !path->start[i + 1]) {
+      // Tall and deep strokes survive better; words are unreadable without.
+      const int haste = y > 16 * 22 || y < -16 * 6 ? hand->haste / 3 : hand->haste;
+      path->x[i] += ((px + path->x[i + 1]) / 2 - x) * haste / 256;
+      path->y[i] += ((py + path->y[i + 1]) / 2 - y) * haste / 256;
+    }
+    px = x;
+    py = y;
+  }
+  // The pen is already on its way out during the last stroke.
+  if (path->count) {
+    path->x[path->count - 1] += 16 * between(&rng, 0, hand->fling);
+    path->y[path->count - 1] += around(&rng, 0, 8 * hand->fling);
+  }
+
   for (int i = 0; i < mark_count; i++) {
     const int at = marks[i].x;
-    const int lift = marks[i].lift;
+    int lift = marks[i].lift;
+    // Bars cross the stem that was actually written: find its top.
+    int top = 0;
+    for (int j = marks[i].tip; j < path->count && j < marks[i].tip + 5; j++) {
+      if (path->y[j] > top) top = path->y[j];
+    }
     int x0, y0, x1, y1;
     switch (marks[i].letter) {
       case 'i':
-        x0 = 16 * 6 + around(&rng, 0, 40);
+        x0 = 16 * 6 + around(&rng, 0, 40) + 8 * between(&rng, 0, hand->fling);
         y0 = 16 * 29 + around(&rng, 0, 40);
-        x1 = x0 + between(&rng, 4, 24);
+        x1 = x0 + between(&rng, 4, 24 + 4 * hand->fling);
         y1 = y0 - between(&rng, 0, 20);
         break;
       case 't':
         x0 = -16 * between(&rng, 0, 6);
-        y0 = 16 * 24 + around(&rng, 0, 40);
-        x1 = 16 * between(&rng, 13, 23);
-        y1 = y0 + around(&rng, 16, 40);
+        y0 = top * 3 / 4 + around(&rng, 0, 40);
+        lift = 0;
+        x1 = 16 * between(&rng, 13, 23 + hand->fling);
+        y1 = y0 + around(&rng, 16, 40 + 6 * hand->fling);
         break;
       case 'f':
         x0 = 16 * 1 + around(&rng, 0, 32);
-        y0 = 16 * 19 + around(&rng, 0, 32);
+        y0 = top / 2 + around(&rng, 0, 32);
+        lift = 0;
         x1 = 16 * between(&rng, 11, 17);
         y1 = y0 + around(&rng, 8, 24);
         break;
@@ -285,7 +334,9 @@ void hand_compose(HandPath *path, const char *word, const Hand *hand,
 
   for (int i = 0; i < path->count; i++) {
     const int x = path->x[i] - left;
-    const int y = path->y[i] + x * slope / 256;
+    const int along = x * 256 / (right - left + 1);
+    const int y = path->y[i] + x * slope / 256 +
+                  bow * (along * (256 - along) / 64) / 256;
     path->x[i] = origin + x * scale_x / 256;
     path->y[i] = box->baseline * 16 - y * scale_y / 256;
   }
@@ -400,6 +451,72 @@ bool hand_ink(HandPath *path, const HandCanvas *canvas, int budget) {
     }
     path->seg++;
     path->step = 0;
+    if (last && path->seg + 1 < path->count) {
+      return true;  // moving the pen to the next stroke takes a moment
+    }
   }
   return false;
+}
+
+//==============================================================================
+// ERASING
+//==============================================================================
+
+void hand_erase_start(HandEraser *eraser, const HandPath *path, int line) {
+  int left = INT16_MAX, right = 0, top = INT16_MAX, bottom = 0;
+  for (int i = 0; i < path->count; i++) {
+    if (path->x[i] < left) left = path->x[i];
+    if (path->x[i] > right) right = path->x[i];
+    if (path->y[i] < top) top = path->y[i];
+    if (path->y[i] > bottom) bottom = path->y[i];
+  }
+  const int radius = line * 16 / 6;
+  *eraser = (HandEraser) {
+    .x = left - radius, .y = top - radius / 4,
+    .width = right - left + 2 * radius, .height = bottom - top + radius / 2,
+    .radius = radius,
+  };
+  // Each rub up or down moves on by a bit more than the eraser's radius.
+  const int rubs = eraser->width / (radius * 5 / 4) + 2;
+  eraser->steps = rubs * (eraser->height / (radius / 3) + 1);
+}
+
+bool hand_erase(HandEraser *eraser, const HandCanvas *canvas,
+                const uint8_t *under, int budget) {
+  const int r = eraser->radius;
+  const int per_rub = eraser->height / (r / 3) + 1;
+
+  for (; budget > 0 && eraser->step < eraser->steps; budget--, eraser->step++) {
+    const int rub = eraser->step / per_rub;
+    int along = eraser->step % per_rub;
+    if (rub & 1) {
+      along = per_rub - along;
+    }
+    const int cy = eraser->y + eraser->height * along / per_rub;
+    // Rub at a slant, the way an arm moves.
+    const int cx = eraser->x + eraser->width * eraser->step / eraser->steps +
+                   (eraser->y + eraser->height / 2 - cy) / 3;
+
+    int x0 = (cx - r) >> 4, x1 = (cx + r) >> 4;
+    int y0 = (cy - r) >> 4, y1 = (cy + r) >> 4;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= canvas->width) x1 = canvas->width - 1;
+    if (y1 >= canvas->height) y1 = canvas->height - 1;
+
+    for (int y = y0; y <= y1; y++) {
+      uint8_t *row = canvas->data + y * canvas->stride;
+      const uint8_t *under_row = under + y * canvas->stride;
+      const int dy = y * 16 + 8 - cy;
+      for (int x = x0; x <= x1; x++) {
+        const int dx = x * 16 + 8 - cx;
+        if (dx * dx + dy * dy <= r * r) {
+          const int at = canvas->bpp == 1 ? x >> 3 : x >> 2;
+          const int mask = canvas->bpp == 1 ? 1 << (x & 7) : 3 << (6 - 2 * (x & 3));
+          row[at] = (row[at] & ~mask) | (under_row[at] & mask);
+        }
+      }
+    }
+  }
+  return eraser->step < eraser->steps;
 }

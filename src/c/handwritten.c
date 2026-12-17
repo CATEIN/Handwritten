@@ -18,9 +18,18 @@
 #define MAX_WORDS 3
 
 #define INVERTED_PKEY 0
+#define FLICK_PKEY 1
+#define ERASE_PKEY 2
+#define CARE_PKEY 3
 
 #define FRAME_MS 33
 #define FRAMES_PER_WORD 24
+#define FRAMES_PER_ERASE 14
+
+// Time between the two flicks of a double flick. Anything quicker is the
+// same flick being reported twice.
+#define FLICK_MIN_MS 200
+#define FLICK_MAX_MS 1500
 
 //==============================================================================
 // PROPERTIES
@@ -52,10 +61,18 @@ static GColor s_palette[4];
 static Word s_words[MAX_WORDS];
 static Hand s_hand;
 static HandPath s_path;  // the word being written
+static HandEraser s_erasers[MAX_WORDS];  // done when step == steps
+static uint8_t *s_under;                 // the page without the erased words
 static int s_steps_per_frame;
 static AppTimer *s_timer;
 
+static enum { FlickIdle, FlickSettling, FlickListening } s_flick_state;
+static AppTimer *s_flick_timer;
+
 static bool s_inverted;
+static bool s_flick = true;
+static bool s_erase = true;
+static HandCare s_care = HandSloppy;
 
 //==============================================================================
 // WRITING
@@ -119,6 +136,24 @@ static int next_pending_word(void) {
   return -1;
 }
 
+static void ink_word(int index, const HandCanvas *canvas) {
+  compose_word(index);
+  while (hand_ink(&s_path, canvas, INT16_MAX)) {
+  }
+}
+
+// The words that are not about to change.
+static void ink_settled_words(uint8_t *data) {
+  HandCanvas canvas = s_canvas;
+  canvas.data = data;
+  memset(data, 0, canvas.stride * canvas.height);
+  for (int i = 0; i < MAX_WORDS; i++) {
+    if (s_words[i].text && !s_words[i].pending) {
+      ink_word(i, &canvas);
+    }
+  }
+}
+
 static void start_next_word(void);
 
 static void handle_frame(void *context) {
@@ -143,24 +178,93 @@ static void start_next_word(void) {
   s_timer = app_timer_register(FRAME_MS, handle_frame, NULL);
 }
 
-// Put the words that stay on a blank page, then write out the pending ones.
-static void draw_page(void) {
+static void stop_erasing(void) {
+  memset(s_erasers, 0, sizeof(s_erasers));
+  free(s_under);
+  s_under = NULL;
+}
+
+static void stop_timer(void) {
   if (s_timer) {
     app_timer_cancel(s_timer);
     s_timer = NULL;
   }
-  memset(s_canvas.data, 0, s_canvas.stride * s_canvas.height);
-  for (int i = 0; i < MAX_WORDS; i++) {
-    if (s_words[i].text && !s_words[i].pending) {
-      compose_word(i);
-      hand_ink(&s_path, &s_canvas, INT16_MAX);
-    }
-  }
+}
+
+// Put the words that stay on a blank page, then write out the pending ones.
+static void draw_page(void) {
+  stop_timer();
+  stop_erasing();
+  ink_settled_words(s_canvas.data);
   layer_mark_dirty(s_page_layer);
   start_next_word();
 }
 
-static void display_time(const struct tm *time) {
+static void handle_erase_frame(void *context) {
+  s_timer = NULL;
+  for (int i = 0; i < MAX_WORDS; i++) {
+    HandEraser *eraser = &s_erasers[i];
+    if (eraser->step < eraser->steps) {
+      hand_erase(eraser, &s_canvas, s_under, eraser->steps / FRAMES_PER_ERASE + 1);
+      layer_mark_dirty(s_page_layer);
+      s_timer = app_timer_register(FRAME_MS, handle_erase_frame, NULL);
+      return;
+    }
+  }
+  draw_page();  // also sweeps away the crumbs
+}
+
+// Replace the words on the page. With `rewrite`, write all of them anew in
+// another hand even if they stay the same.
+static void set_words(const char *const texts[MAX_WORDS], bool rewrite) {
+  // Two and three lines are centred differently on a round screen.
+  const bool all = rewrite ||
+      PBL_IF_ROUND_ELSE(!texts[2] != !s_words[2].text, false);
+
+  // Find the ink to rub out first, while the old words can still be composed.
+  // Of the pending words, only the one being written has left any.
+  const int writing = s_timer && !s_under ? next_pending_word() : -1;
+  bool change[MAX_WORDS], changed = false, erase = false;
+  for (int i = 0; i < MAX_WORDS; i++) {
+    change[i] = all || texts[i] != s_words[i].text;
+    changed |= change[i];
+    if (s_erase && change[i] && s_words[i].text &&
+        (!s_words[i].pending || i == writing)) {
+      compose_word(i);
+      hand_erase_start(&s_erasers[i], &s_path, s_canvas.height / 4);
+    }
+    erase |= s_erasers[i].step < s_erasers[i].steps;
+  }
+  if (!changed) {
+    return;
+  }
+  stop_timer();
+
+  for (int i = 0; i < MAX_WORDS; i++) {
+    if (change[i]) {
+      s_words[i] = (Word) {
+        .text = texts[i],
+        .seed = new_seed(),
+        .pending = texts[i] != NULL,
+      };
+    }
+  }
+  if (rewrite) {
+    hand_random(&s_hand, s_care, new_seed());
+  }
+
+  if (erase && !s_under) {
+    s_under = malloc(s_canvas.stride * s_canvas.height);
+  }
+  if (erase && s_under) {
+    ink_settled_words(s_under);
+    s_timer = app_timer_register(FRAME_MS, handle_erase_frame, NULL);
+  } else {
+    draw_page();
+  }
+}
+
+static void display_time(const struct tm *time, bool rewrite) {
   const int hour = time->tm_hour % 12;
   const int minute = time->tm_min;
 
@@ -171,33 +275,57 @@ static void display_time(const struct tm *time) {
     texts[1] = TENS[minute / 10 - 2];
     texts[2] = minute % 10 ? NUMBERS[minute % 10] : NULL;
   }
+  // Every hour brings a new hand.
+  set_words(texts, rewrite || texts[0] != s_words[0].text);
+}
 
-  const bool new_hour = texts[0] != s_words[0].text;
-  // Two and three lines are centred differently on a round screen.
-  const bool new_layout = PBL_IF_ROUND_ELSE(!texts[2] != !s_words[2].text, false);
-
-  bool changed = false;
-  for (int i = 0; i < MAX_WORDS; i++) {
-    if (new_hour || new_layout || texts[i] != s_words[i].text) {
-      s_words[i] = (Word) {
-        .text = texts[i],
-        .seed = new_seed(),
-        .pending = texts[i] != NULL,
-      };
-      changed = true;
-    }
-  }
-
-  if (new_hour) {
-    hand_random(&s_hand, new_seed());
-  }
-  if (changed) {
-    draw_page();
-  }
+static void rewrite_time(void) {
+  const time_t now = time(NULL);
+  display_time(localtime(&now), true);
 }
 
 static void handle_minute_tick(struct tm *tick_time, TimeUnits units_changed) {
-  display_time(tick_time);
+  display_time(tick_time, false);
+}
+
+// Flicking the wrist twice writes the time again. This is timed with timers
+// because time_ms() can jump, even backwards.
+static void handle_flick_timer(void *context) {
+  if (s_flick_state == FlickSettling) {
+    s_flick_state = FlickListening;
+    s_flick_timer = app_timer_register(FLICK_MAX_MS - FLICK_MIN_MS, handle_flick_timer, NULL);
+  } else {
+    s_flick_state = FlickIdle;
+    s_flick_timer = NULL;
+  }
+}
+
+static void reset_flick(void) {
+  if (s_flick_timer) {
+    app_timer_cancel(s_flick_timer);
+    s_flick_timer = NULL;
+  }
+  s_flick_state = FlickIdle;
+}
+
+static void handle_flick(AccelAxisType axis, int32_t direction) {
+  if (s_flick_state == FlickIdle) {
+    s_flick_state = FlickSettling;
+    s_flick_timer = app_timer_register(FLICK_MIN_MS, handle_flick_timer, NULL);
+  } else if (s_flick_state == FlickListening) {
+    reset_flick();
+    if (!s_timer) {  // not while the pen or the eraser is busy
+      rewrite_time();
+    }
+  }
+}
+
+static void update_flick(void) {
+  accel_tap_service_unsubscribe();
+  reset_flick();
+  if (s_flick) {
+    accel_tap_service_subscribe(handle_flick);
+  }
 }
 
 //==============================================================================
@@ -251,9 +379,9 @@ static void window_load(Window *window) {
   update_colors();
 
   // Avoids a blank screen on watch start.
-  const time_t now = time(NULL);
-  display_time(localtime(&now));
+  rewrite_time();
 
+  update_flick();
   tick_timer_service_subscribe(MINUTE_UNIT, handle_minute_tick);
 #if PBL_API_EXISTS(unobstructed_area_service_subscribe)
   unobstructed_area_service_subscribe((UnobstructedAreaHandlers) {
@@ -267,10 +395,10 @@ static void window_unload(Window *window) {
   unobstructed_area_service_unsubscribe();
 #endif
   tick_timer_service_unsubscribe();
-  if (s_timer) {
-    app_timer_cancel(s_timer);
-    s_timer = NULL;
-  }
+  accel_tap_service_unsubscribe();
+  reset_flick();
+  stop_timer();
+  stop_erasing();
   layer_destroy(s_page_layer);
   gbitmap_destroy(s_page);
 }
@@ -279,12 +407,52 @@ static void window_unload(Window *window) {
 // SETTINGS
 //==============================================================================
 
+// Returns whether the setting was in the message.
+static bool read_setting(DictionaryIterator *iter, uint32_t key, int *value) {
+  const Tuple *tuple = dict_find(iter, key);
+  if (!tuple) {
+    return false;
+  }
+  // Clay sends the value of a select as text.
+  *value = tuple->type == TUPLE_CSTRING ? atoi(tuple->value->cstring)
+                                        : tuple->value->int32;
+  return true;
+}
+
 static void inbox_received(DictionaryIterator *iter, void *context) {
-  const Tuple *inverted = dict_find(iter, MESSAGE_KEY_Inverted);
-  if (inverted) {
-    s_inverted = inverted->value->int32 != 0;
+  int value;
+  if (read_setting(iter, MESSAGE_KEY_Inverted, &value)) {
+    s_inverted = value != 0;
     persist_write_bool(INVERTED_PKEY, s_inverted);
     update_colors();
+  }
+  if (read_setting(iter, MESSAGE_KEY_DoubleFlick, &value)) {
+    s_flick = value != 0;
+    persist_write_bool(FLICK_PKEY, s_flick);
+    update_flick();
+  }
+  if (read_setting(iter, MESSAGE_KEY_Erase, &value)) {
+    s_erase = value != 0;
+    persist_write_bool(ERASE_PKEY, s_erase);
+  }
+  if (read_setting(iter, MESSAGE_KEY_Care, &value) &&
+      value >= HandNeat && value <= HandScrawl && value != (int)s_care) {
+    s_care = value;
+    persist_write_int(CARE_PKEY, s_care);
+    rewrite_time();
+  }
+}
+
+static void load_settings(void) {
+  s_inverted = persist_read_bool(INVERTED_PKEY);
+  if (persist_exists(FLICK_PKEY)) {
+    s_flick = persist_read_bool(FLICK_PKEY);
+  }
+  if (persist_exists(ERASE_PKEY)) {
+    s_erase = persist_read_bool(ERASE_PKEY);
+  }
+  if (persist_exists(CARE_PKEY)) {
+    s_care = persist_read_int(CARE_PKEY);
   }
 }
 
@@ -293,7 +461,7 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
 //==============================================================================
 
 static void init(void) {
-  s_inverted = persist_read_bool(INVERTED_PKEY);
+  load_settings();
 
   s_window = window_create();
   window_set_window_handlers(s_window, (WindowHandlers) {
@@ -303,7 +471,7 @@ static void init(void) {
   window_stack_push(s_window, true);
 
   app_message_register_inbox_received(inbox_received);
-  app_message_open(64, 16);
+  app_message_open(128, 16);
 }
 
 static void deinit(void) {

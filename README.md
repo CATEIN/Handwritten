@@ -23,8 +23,18 @@ by `src/c/hand.c`, in about 6 KB of integer-only code:
 4. A spline through those points is inked in writing order, so you see the word
    being written. Colour watches get antialiased edges.
 
+Sloppiness is mostly speed: a hurried hand cuts corners, shrinks letters towards
+the end of a word, arches off the line, and overshoots its t bars and tails.
+
 A word is redrawn from its random seed, so the lines that are not changing stay
 exactly as they were written.
+
+## Settings
+
+- **White background**
+- **Handwriting**: neat, casual, sloppy or doctor's scrawl
+- **Erase old words**: rub words out before writing new ones
+- **Double wrist flick**: flick twice to write the time again in a new hand
 
 ## Build
 

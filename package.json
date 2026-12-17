@@ -1,7 +1,7 @@
 {
   "name": "handwritten",
   "author": "CATEIN",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Pebble watchface that writes the time in procedurally generated handwriting",
   "keywords": ["pebble-app"],
   "private": true,
@@ -18,7 +18,7 @@
       "watchface": true
     },
     "capabilities": ["configurable"],
-    "messageKeys": ["Inverted"],
+    "messageKeys": ["Inverted", "Care", "Erase", "DoubleFlick"],
     "resources": {
       "media": [
         {
